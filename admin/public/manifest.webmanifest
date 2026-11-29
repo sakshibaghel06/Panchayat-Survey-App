@@ -1,0 +1,19 @@
+{
+  "name": "Panchayat Survey",
+  "short_name": "Panchayat",
+  "description": "Mobile-first Panchayat election survey application",
+  "start_url": "/login",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f5f7fb",
+  "theme_color": "#205a91",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

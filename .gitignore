@@ -1,0 +1,13 @@
+node_modules/
+.expo/
+.next/
+dist/
+*.env
+*.env.*
+!.env.example
+!admin/.env.example
+!mobile/.env.example
+
+supabase/.temp/
+
+**/.claude/settings.json
