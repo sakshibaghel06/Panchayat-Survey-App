@@ -3,8 +3,17 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { getSupabaseClient, isSupabaseConfigured } from "@/lib/supabase";
+import { Building2, ClipboardCheck, UsersRound, CalendarDays, Activity, ClipboardList } from "lucide-react";
+import { ProductionShell } from "@/components/production-shell";
+import { PageHeading, EmptyState, Notice } from "@/components/ui";
+import { getProductionIdentity, signOutProductionSession } from "@/lib/production-session";
+import { dashboardPathForRole, loginPathForRole, type ApplicationRole } from "@/lib/application-roles";
+import { ProductionRouteGuard } from "@/components/production-route-guard";
 
-type Role = "super_admin" | "admin" | "panchayat_admin";
+type Role = Extract<ApplicationRole, "super_admin" | "panchayat_admin">;
+
+const SUPER_ADMIN_ROLES = ["super_admin"] as const;
+const PANCHAYAT_ADMIN_ROLES = ["panchayat_admin"] as const;
 
 type Props = {
   role: Role;
@@ -30,72 +39,78 @@ export function RoleDashboard({ role }: Props) {
         setLoading(false);
         return;
       }
+      const identityResult = await getProductionIdentity();
+      if (identityResult.status !== "ready") {
+        await signOutProductionSession("local");
+        router.replace(loginPathForRole(role));
+        return;
+      }
+      if (identityResult.identity.role !== role) {
+        router.replace(dashboardPathForRole(identityResult.identity.role));
+        return;
+      }
+
       const supabase = getSupabaseClient();
-      const { data: session } = await supabase.auth.getSession();
-      if (!session.session) {
-        router.replace(role === "super_admin" ? "/super-admin/login" : role === "admin" ? "/admin/login" : "/panchayat-admin/login");
-        return;
-      }
-      const { data: profile } = await supabase
-        .from("profiles")
-        .select("role,panchayat_id")
-        .eq("id", session.session.user.id)
-        .single();
-      if (!profile || profile.role !== role) {
-        await supabase.auth.signOut();
-        router.replace("/login");
-        return;
-      }
 
       let panchayatIds: string[] | null = null;
       if (role === "panchayat_admin") {
-        panchayatIds = profile.panchayat_id ? [profile.panchayat_id] : [];
-        if (profile.panchayat_id) {
-          const { data: panchayat } = await supabase
+        panchayatIds = identityResult.identity.panchayatId ? [identityResult.identity.panchayatId] : [];
+        if (identityResult.identity.panchayatId) {
+          const { data: panchayat, error: nameError } = await supabase
             .from("panchayats")
             .select("name")
-            .eq("id", profile.panchayat_id)
+            .eq("id", identityResult.identity.panchayatId)
             .single();
+          if (nameError) throw nameError;
           if (panchayat?.name) setName(panchayat.name);
         }
-      } else if (role === "admin") {
-        const { data: assignments } = await supabase
-          .from("admin_panchayat_assignments")
-          .select("panchayat_id")
-          .eq("profile_id", session.session.user.id);
-        panchayatIds = (assignments ?? []).map((row) => row.panchayat_id);
       }
 
-      let panchayatQuery = supabase.from("panchayats").select("id,is_active", { count: "exact" });
-      if (panchayatIds !== null) panchayatQuery = panchayatQuery.in("id", panchayatIds);
-      const { data: panchayats, count: panchayatCount, error: panchayatError } = await panchayatQuery;
-      if (panchayatError) throw panchayatError;
-
+      let panchayatQuery = supabase.from("panchayats").select("id", { count: "exact", head: true });
+      let activePanchayatQuery = supabase.from("panchayats").select("id", { count: "exact", head: true }).eq("is_active", true);
       let operatorQuery = supabase
         .from("profiles")
         .select("id", { count: "exact", head: true })
         .eq("role", "panchayat");
-      if (panchayatIds !== null) operatorQuery = operatorQuery.in("panchayat_id", panchayatIds);
-      const { count: operatorCount, error: operatorError } = await operatorQuery;
-      if (operatorError) throw operatorError;
-
       let surveyQuery = supabase
         .from("surveys")
-        .select("id,finished_at", { count: "exact" })
+        .select("id", { count: "exact", head: true })
         .eq("sync_status", "uploaded");
-      if (panchayatIds !== null) surveyQuery = surveyQuery.in("panchayat_id", panchayatIds);
-      const { data: surveys, count: surveyCount, error: surveyError } = await surveyQuery;
-      if (surveyError) throw surveyError;
       const today = new Date();
       today.setHours(0, 0, 0, 0);
-      const todayCount = (surveys ?? []).filter((survey) => survey.finished_at && new Date(survey.finished_at) >= today).length;
+      const tomorrow = new Date(today);
+      tomorrow.setDate(tomorrow.getDate() + 1);
+      let todayQuery = supabase
+        .from("surveys")
+        .select("id", { count: "exact", head: true })
+        .eq("sync_status", "uploaded")
+        .gte("finished_at", today.toISOString())
+        .lt("finished_at", tomorrow.toISOString());
+      if (panchayatIds !== null) {
+        panchayatQuery = panchayatQuery.in("id", panchayatIds);
+        activePanchayatQuery = activePanchayatQuery.in("id", panchayatIds);
+        operatorQuery = operatorQuery.in("panchayat_id", panchayatIds);
+        surveyQuery = surveyQuery.in("panchayat_id", panchayatIds);
+        todayQuery = todayQuery.in("panchayat_id", panchayatIds);
+      }
+
+      const [panchayatResult, activePanchayatResult, operatorResult, surveyResult, todayResult] = await Promise.all([
+        panchayatQuery,
+        activePanchayatQuery,
+        operatorQuery,
+        surveyQuery,
+        todayQuery,
+      ]);
+      const failedResult = [panchayatResult, activePanchayatResult, operatorResult, surveyResult, todayResult]
+        .find((result) => result.error);
+      if (failedResult?.error) throw failedResult.error;
 
       setMetrics({
-        panchayats: panchayatCount ?? panchayats?.length ?? 0,
-        activePanchayats: (panchayats ?? []).filter((row) => row.is_active).length,
-        operators: operatorCount ?? 0,
-        surveys: surveyCount ?? surveys?.length ?? 0,
-        today: todayCount,
+        panchayats: panchayatResult.count ?? 0,
+        activePanchayats: activePanchayatResult.count ?? 0,
+        operators: operatorResult.count ?? 0,
+        surveys: surveyResult.count ?? 0,
+        today: todayResult.count ?? 0,
       });
       setLoading(false);
     })().catch((caught) => {
@@ -104,40 +119,53 @@ export function RoleDashboard({ role }: Props) {
     });
   }, [role, router]);
 
-  async function logout() {
-    await getSupabaseClient().auth.signOut();
-    router.replace(role === "super_admin" ? "/super-admin/login" : role === "admin" ? "/admin/login" : "/panchayat-admin/login");
-  }
-
   if (loading) return <main className="loading-screen"><span className="loading-spinner" /><p>Loading dashboard...</p></main>;
+  const allowedRoles = role === "super_admin" ? SUPER_ADMIN_ROLES : PANCHAYAT_ADMIN_ROLES;
   return (
-    <main style={{ minHeight: "100vh", background: "var(--canvas)", padding: 24 }}>
-      <section style={{ maxWidth: 1100, margin: "0 auto" }}>
-        <header style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 16 }}>
-          <div><p className="eyebrow">{role === "super_admin" ? "PLATFORM ADMINISTRATION" : role === "admin" ? "ADMINISTRATION" : "PANCHAYAT ADMINISTRATION"}</p><h1>{name}</h1></div>
-          <button className="button button-secondary" onClick={logout}>Logout</button>
-        </header>
-        {error ? <p className="notice notice-error" role="alert">{error}</p> : null}
-        <div className="metric-grid" style={{ marginTop: 24 }}>
+    <ProductionRouteGuard
+      allowedRoles={allowedRoles}
+      loginPath={loginPathForRole(role)}
+    >
+      <ProductionShell role={role} title="Overview">
+        <PageHeading eyebrow={role === "super_admin" ? "PROGRAM OVERVIEW" : "PANCHAYAT OVERVIEW"} title={name} description={role === "super_admin" ? "Monitor survey operations across the complete program." : "Monitor survey activity and field operations for your assigned Panchayat."} />
+        {error ? <Notice kind="error" onDismiss={() => setError("")}>{error}</Notice> : null}
+        <section className="production-metrics" aria-label="Dashboard summary">
           {[
-            ["Panchayats", metrics.panchayats],
-            ["Active Panchayats", metrics.activePanchayats],
-            ["Survey Operators", metrics.operators],
-            ["Submitted Surveys", metrics.surveys],
-            ["Surveys Today", metrics.today],
-          ].map(([label, value]) => (
-            <article className="metric-card" key={String(label)}><span className="metric-label">{label}</span><strong className="metric-value">{value}</strong></article>
+            { label: "Panchayats", value: metrics.panchayats, icon: Building2, tone: "blue" },
+            { label: "Active Panchayats", value: metrics.activePanchayats, icon: Activity, tone: "teal" },
+            { label: "Survey Operators", value: metrics.operators, icon: UsersRound, tone: "violet" },
+            { label: "Submitted Surveys", value: metrics.surveys, icon: ClipboardCheck, tone: "green" },
+            { label: "Surveys Today", value: metrics.today, icon: CalendarDays, tone: "amber" },
+          ].map(({ label, value, icon: Icon, tone }) => (
+            <article className="production-metric-card" key={label}>
+              <div className={`production-metric-icon production-metric-icon-${tone}`}><Icon size={19} /></div>
+              <div><span>{label}</span><strong>{value}</strong></div>
+            </article>
           ))}
-        </div>
-        <nav style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 18 }}>
-          <a className="button button-secondary" href="/admin/panchayats">Panchayats</a>
-          <a className="button button-secondary" href="/admin/questions">Questions</a>
-          <a className="button button-secondary" href="/admin/surveys">Survey Results</a>
-          <a className="button button-secondary" href="/admin/map">Location Map</a>
-          <a className="button button-secondary" href="/admin/recordings">Audio Recordings</a>
-          <a className="button button-secondary" href="/admin/export">Reports and Export</a>
-        </nav>
-      </section>
-    </main>
+        </section>
+        <section className="production-dashboard-grid">
+          <article className="production-panel">
+            <div className="production-panel-heading"><div><p className="eyebrow">FIELD OPERATIONS</p><h2>Survey overview</h2></div></div>
+            {metrics.surveys > 0 ? (
+              <div className="production-overview-empty">
+                <strong>{metrics.surveys}</strong>
+                <span>submitted surveys are visible to this workspace</span>
+                <a className="button button-primary" href="/admin/surveys">View survey results</a>
+              </div>
+            ) : <EmptyState title="No survey submissions yet" description="Completed surveys will appear here and in the survey results module." />}
+          </article>
+          <article className="production-panel">
+            <div className="production-panel-heading"><div><p className="eyebrow">QUICK ACTIONS</p><h2>Continue working</h2></div></div>
+            <div className="production-action-list">
+              <a href="/admin/panchayats"><Building2 size={17} /><span><b>{role === "super_admin" ? "Panchayat management" : "Field team"}</b><small>{role === "super_admin" ? "Review Panchayats and accounts" : "Manage Survey Operators in your Panchayat"}</small></span></a>
+              {role === "super_admin" ? (
+                <a href="/admin/questions"><ClipboardCheck size={17} /><span><b>Question library</b><small>Manage active survey questions</small></span></a>
+              ) : null}
+              <a href="/admin/surveys"><ClipboardList size={17} /><span><b>Survey results</b><small>Review submissions and answers</small></span></a>
+            </div>
+          </article>
+        </section>
+      </ProductionShell>
+    </ProductionRouteGuard>
   );
 }

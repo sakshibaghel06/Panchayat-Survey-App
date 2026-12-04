@@ -4,12 +4,26 @@ import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { getSupabaseClient, isSupabaseConfigured } from "@/lib/supabase";
 import { getPendingSurveys, removePendingSurvey, type PendingBrowserSurvey } from "@/lib/browser-offline";
+import { ClipboardCheck, RefreshCw, Signal, SignalLow } from "lucide-react";
+import { ProductionShell } from "@/components/production-shell";
+import { PageHeading, Notice } from "@/components/ui";
+import { getProductionIdentity, signOutProductionSession } from "@/lib/production-session";
+import { dashboardPathForRole } from "@/lib/application-roles";
+
+type RecentSurvey = {
+  id: string;
+  finished_at: string | null;
+  sync_status: string;
+};
 
 export function ProductionDashboard() {
   const router = useRouter();
   const [name, setName] = useState("Panchayat");
   const [count, setCount] = useState(0);
   const [pending, setPending] = useState(0);
+  const [recentSurveys, setRecentSurveys] = useState<RecentSurvey[]>([]);
+  const [unscopedPending, setUnscopedPending] = useState(0);
+  const [staleAssignmentPending, setStaleAssignmentPending] = useState(0);
   const [status, setStatus] = useState("Checking connection...");
   const [error, setError] = useState("");
 
@@ -36,6 +50,9 @@ export function ProductionDashboard() {
       p_answers: survey.answers,
       p_consent_at: survey.consented_at,
       p_recording_interrupted: survey.recording_interrupted ?? false,
+      p_location_consented_at: survey.location_consented_at
+        ?? (survey.latitude !== null || survey.longitude !== null || survey.accuracy_m !== null ? survey.consented_at : null),
+      p_audio_consented_at: survey.audio_consented_at ?? (audioPath ? survey.consented_at : null),
     });
     if (error) throw error;
     await removePendingSurvey(survey.client_submission_id);
@@ -47,41 +64,59 @@ export function ProductionDashboard() {
       setError("Supabase is not configured.");
       return;
     }
+    const identityResult = await getProductionIdentity();
+    if (identityResult.status !== "ready") {
+      await signOutProductionSession("local");
+      router.replace("/login");
+      return;
+    }
+    if (identityResult.identity.role !== "survey_operator") {
+      router.replace(dashboardPathForRole(identityResult.identity.role));
+      return;
+    }
+    const panchayatId = identityResult.identity.panchayatId;
+    if (!panchayatId) {
+      setError("This Survey Operator account has no assigned Panchayat.");
+      return;
+    }
     const supabase = getSupabaseClient();
-    const { data: session } = await supabase.auth.getSession();
-    if (!session.session) {
-      router.replace("/login");
-      return;
-    }
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("role,panchayat_id")
-      .eq("id", session.session.user.id)
-      .single();
-    if (!profile || profile.role !== "panchayat") {
-      await supabase.auth.signOut();
-      router.replace("/login");
-      return;
-    }
     const { data: panchayat } = await supabase
       .from("panchayats")
       .select("name,is_active")
-      .eq("id", profile.panchayat_id)
+      .eq("id", panchayatId)
       .single();
     if (!panchayat?.is_active) {
-      await supabase.auth.signOut();
+      await signOutProductionSession("local");
       router.replace("/login");
       return;
     }
     setName(panchayat.name);
-    const { count: total } = await supabase
+    const { count: total, error: surveyError } = await supabase
       .from("surveys")
       .select("id", { count: "exact", head: true })
-      .eq("panchayat_id", profile.panchayat_id)
+      .eq("panchayat_id", panchayatId)
       .eq("sync_status", "uploaded");
+    if (surveyError) throw surveyError;
     setCount(total ?? 0);
-    const local = (await getPendingSurveys()).filter((item) => item.panchayat_id === profile.panchayat_id);
+    const { data: recent, error: recentError } = await supabase
+      .from("surveys")
+      .select("id,finished_at,sync_status")
+      .order("finished_at", { ascending: false, nullsFirst: false })
+      .limit(10);
+    if (recentError) throw recentError;
+    setRecentSurveys((recent ?? []) as RecentSurvey[]);
+    const savedSurveys = await getPendingSurveys();
+    const local = savedSurveys.filter((item) =>
+      item.panchayat_id === panchayatId
+      && item.owner_user_id === identityResult.identity.user.id
+    );
     setPending(local.length);
+    setUnscopedPending(savedSurveys.filter((item) =>
+      item.panchayat_id === panchayatId && !item.owner_user_id
+    ).length);
+    setStaleAssignmentPending(savedSurveys.filter((item) =>
+      item.owner_user_id === identityResult.identity.user.id && item.panchayat_id !== panchayatId
+    ).length);
   }, [router]);
 
   const syncPending = useCallback(async () => {
@@ -89,30 +124,63 @@ export function ProductionDashboard() {
       setStatus("Offline");
       return;
     }
-    setStatus("Syncing...");
-    const supabase = getSupabaseClient();
-    const { data: session } = await supabase.auth.getSession();
-    const { data: profile } = session.session
-      ? await supabase.from("profiles").select("panchayat_id").eq("id", session.session.user.id).single()
-      : { data: null };
-    const local = (await getPendingSurveys()).filter((item) =>
-      !profile?.panchayat_id || item.panchayat_id === profile.panchayat_id
-    );
-    let uploaded = 0;
-    for (const survey of local) {
-      try {
-        if (await syncSurvey(survey)) uploaded += 1;
-      } catch (caught) {
-        console.error("Pending survey synchronization failed:", caught);
+    setError("");
+    try {
+      const identityResult = await getProductionIdentity();
+      if (identityResult.status !== "ready") {
+        await signOutProductionSession("local");
+        router.replace("/login");
+        return;
       }
+      if (identityResult.identity.role !== "survey_operator") {
+        router.replace(dashboardPathForRole(identityResult.identity.role));
+        return;
+      }
+      const panchayatId = identityResult.identity.panchayatId;
+      if (!panchayatId) throw new Error("This Survey Operator account has no assigned Panchayat.");
+      setStatus("Syncing...");
+      const savedSurveys = await getPendingSurveys();
+      const local = savedSurveys.filter((item) =>
+        item.panchayat_id === panchayatId
+        && item.owner_user_id === identityResult.identity.user.id
+      );
+      setUnscopedPending(savedSurveys.filter((item) =>
+        item.panchayat_id === panchayatId && !item.owner_user_id
+      ).length);
+      setStaleAssignmentPending(savedSurveys.filter((item) =>
+        item.owner_user_id === identityResult.identity.user.id && item.panchayat_id !== panchayatId
+      ).length);
+      let uploaded = 0;
+      let failed = 0;
+      for (const survey of local) {
+        try {
+          if (await syncSurvey(survey)) uploaded += 1;
+        } catch (caught) {
+          failed += 1;
+          console.error("Pending survey synchronization failed:", caught);
+        }
+      }
+      await load();
+      if (failed > 0) {
+        setStatus(uploaded
+          ? `${uploaded} synchronized; ${failed} still pending`
+          : `${failed} survey(s) still pending`);
+        setError("One or more saved surveys could not be synchronized. They remain stored on this device; check your connection and try again.");
+      } else {
+        setStatus(uploaded ? `${uploaded} survey(s) synchronized` : "Up to date");
+      }
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : "Could not synchronize pending surveys.";
+      setError(message);
+      setStatus("Sync failed");
     }
-    await load();
-    setStatus(uploaded ? `${uploaded} survey(s) synchronized` : "Up to date");
-  }, [load, syncSurvey]);
+  }, [load, router, syncSurvey]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      void load();
+      void load().catch((caught: unknown) => {
+        setError(caught instanceof Error ? caught.message : "Could not load the survey workspace.");
+      });
       void syncPending();
     }, 0);
     const handler = () => { if (navigator.onLine) void syncPending(); };
@@ -123,27 +191,57 @@ export function ProductionDashboard() {
     };
   }, [load, syncPending]);
 
-  async function logout() {
-    await getSupabaseClient().auth.signOut();
-    router.replace("/login");
-  }
-
   return (
-    <main className="worker-page">
-      <header className="worker-header">
-        <div className="worker-brand"><span className="brand-symbol">P</span><span><b>Panchayat Survey Portal</b><small>{name}</small></span></div>
-        <button className="button button-secondary" onClick={logout}>Logout</button>
-      </header>
-      <section className="worker-content">
-        <div className="worker-heading"><div><p className="eyebrow">WELCOME</p><h1>{name}</h1></div><span className={`status-badge ${navigator.onLine ? "status-success" : "status-danger"}`}>{navigator.onLine ? "Online" : "Offline"}</span></div>
-        {error ? <p className="notice notice-error" role="alert">{error}</p> : null}
-        <div className="worker-metrics">
-          <article><span>Completed surveys</span><strong>{count}</strong><small>Successfully synchronized</small></article>
-          <article><span>Waiting to sync</span><strong>{pending}</strong><small>{pending ? "Saved safely on this device" : "No pending surveys"}</small></article>
-        </div>
-        <button className="worker-start" onClick={() => router.push("/survey/consent")}><span><b>Start new survey</b><small>Consent, GPS and recording will be confirmed first</small></span><span aria-hidden="true">→</span></button>
-        <article className="worker-sync"><div><b>{status}</b><small>{navigator.onLine ? "Internet connection available" : "Reconnect to synchronize saved surveys"}</small></div>{pending > 0 ? <button className="button button-secondary" onClick={syncPending}>Retry sync</button> : null}</article>
+    <ProductionShell role="survey_operator" title="Home">
+      <PageHeading eyebrow="FIELD WORKSPACE" title={name} description="Collect surveys and keep your completed work synchronized." />
+      {error ? <Notice kind="error" onDismiss={() => setError("")}>{error}</Notice> : null}
+      {unscopedPending > 0 ? (
+        <p className="premium-auth-warning" role="status">
+          {unscopedPending} saved submission(s) on this device predate account ownership checks and are paused to avoid syncing them as another operator. Contact your administrator; these local records have not been deleted.
+        </p>
+      ) : null}
+      {staleAssignmentPending > 0 ? (
+        <p className="premium-auth-warning" role="status">
+          {staleAssignmentPending} saved submission(s) belong to a previous Panchayat assignment and are paused. Contact your administrator; these local records have not been deleted.
+        </p>
+      ) : null}
+      <section className="production-metrics production-operator-metrics">
+        <article className="production-metric-card">
+          <div className="production-metric-icon production-metric-icon-green"><ClipboardCheck size={20} /></div>
+          <div><span>Completed surveys</span><strong>{count}</strong></div>
+        </article>
+        <article className="production-metric-card">
+          <div className="production-metric-icon production-metric-icon-amber"><RefreshCw size={20} /></div>
+          <div><span>Waiting to sync</span><strong>{pending}</strong></div>
+        </article>
       </section>
-    </main>
+      <a className="production-start-survey" href="/survey/consent">
+        <span className="production-start-icon"><ClipboardCheck size={25} /></span>
+        <span><b>Start new survey</b><small>Citizen consent will be confirmed before collection begins</small></span>
+        <span aria-hidden="true">→</span>
+      </a>
+      <section className="production-panel">
+        <div className="production-panel-heading">
+          <div><p className="eyebrow">PANCHAYAT SUBMISSIONS</p><h2>Recent surveys</h2></div>
+        </div>
+        {recentSurveys.length === 0 ? (
+          <div className="production-overview-empty"><span>Authorized survey submissions for your assigned Panchayat appear here after synchronization.</span></div>
+        ) : (
+          <div className="operator-survey-history">
+            {recentSurveys.map((survey) => (
+              <article className="operator-survey-history-row" key={survey.id}>
+                <div><b>Survey {survey.id.slice(0, 8)}</b><small>{survey.finished_at ? new Date(survey.finished_at).toLocaleString() : "Completion time unavailable"}</small></div>
+                <span className={`question-state ${survey.sync_status === "uploaded" ? "question-state-active" : "question-state-inactive"}`}>{survey.sync_status}</span>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+      <article className="production-sync-card">
+        <div className={`production-sync-icon ${navigator.onLine ? "production-sync-online" : "production-sync-offline"}`}>{navigator.onLine ? <Signal size={18} /> : <SignalLow size={18} />}</div>
+        <div><b>{status}</b><small>{navigator.onLine ? "Internet connection available" : "Reconnect to synchronize saved surveys"}</small></div>
+        {pending > 0 ? <button className="button button-secondary" onClick={syncPending}>Sync now</button> : null}
+      </article>
+    </ProductionShell>
   );
 }

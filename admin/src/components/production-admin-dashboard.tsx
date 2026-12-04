@@ -3,6 +3,11 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { getSupabaseClient, isSupabaseConfigured } from "@/lib/supabase";
+import { Building2, Activity, ClipboardCheck, CalendarDays } from "lucide-react";
+import { ProductionShell } from "@/components/production-shell";
+import { EmptyState, Notice, PageHeading } from "@/components/ui";
+import { getProductionIdentity } from "@/lib/production-session";
+import { dashboardPathForRole } from "@/lib/application-roles";
 
 export function ProductionAdminDashboard() {
   const router = useRouter();
@@ -17,22 +22,16 @@ export function ProductionAdminDashboard() {
         setLoading(false);
         return;
       }
+      const identityResult = await getProductionIdentity();
+      if (identityResult.status !== "ready") {
+        router.replace("/admin/login");
+        return;
+      }
+      if (identityResult.identity.role !== "super_admin") {
+        router.replace(dashboardPathForRole(identityResult.identity.role));
+        return;
+      }
       const supabase = getSupabaseClient();
-      const { data: session } = await supabase.auth.getSession();
-      if (!session.session) {
-        router.replace("/admin/login");
-        return;
-      }
-      const { data: profile } = await supabase
-        .from("profiles")
-        .select("role")
-        .eq("id", session.session.user.id)
-        .single();
-      if (!profile || !["admin", "super_admin"].includes(profile.role)) {
-        await supabase.auth.signOut();
-        router.replace("/admin/login");
-        return;
-      }
       const [panchayats, active, surveys] = await Promise.all([
         supabase.from("panchayats").select("id", { count: "exact", head: true }),
         supabase.from("panchayats").select("id", { count: "exact", head: true }).eq("is_active", true),
@@ -40,11 +39,16 @@ export function ProductionAdminDashboard() {
       ]);
       const today = new Date();
       today.setHours(0, 0, 0, 0);
+      const tomorrow = new Date(today);
+      tomorrow.setDate(tomorrow.getDate() + 1);
       const todaySurveys = await supabase
         .from("surveys")
         .select("id", { count: "exact", head: true })
         .gte("finished_at", today.toISOString())
+        .lt("finished_at", tomorrow.toISOString())
         .eq("sync_status", "uploaded");
+      const failedResult = [panchayats, active, surveys, todaySurveys].find((result) => result.error);
+      if (failedResult?.error) throw failedResult.error;
       setMetrics({
         panchayats: panchayats.count ?? 0,
         active: active.count ?? 0,
@@ -59,32 +63,30 @@ export function ProductionAdminDashboard() {
     });
   }, [router]);
 
-  async function logout() {
-    await getSupabaseClient().auth.signOut();
-    router.replace("/admin/login");
-  }
-
   if (loading) return <main className="loading-screen"><span className="loading-spinner" /><p>Loading administration...</p></main>;
   return (
-    <main style={{ minHeight: "100vh", background: "var(--canvas)", padding: 20 }}>
-      <header style={{ maxWidth: 1100, margin: "0 auto", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <h1>Admin dashboard</h1><button className="button button-quiet" onClick={logout}>Logout</button>
-      </header>
-      {error ? <p role="alert" style={{ color: "var(--red)", maxWidth: 1100, margin: "12px auto" }}>{error}</p> : null}
-      <section style={{ maxWidth: 1100, margin: "24px auto", display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(180px,1fr))", gap: 12 }}>
-        {[["Panchayats", metrics.panchayats], ["Active", metrics.active], ["Completed surveys", metrics.surveys], ["Completed today", metrics.today]].map(([label, value]) => (
-          <article key={String(label)} style={{ background: "white", borderRadius: 14, border: "1px solid var(--line)", padding: 20 }}><p>{label}</p><strong style={{ fontSize: 34, color: "var(--green)" }}>{value}</strong></article>
+    <ProductionShell role="super_admin" title="Overview">
+      <PageHeading eyebrow="PROGRAM OVERVIEW" title="Administration" description="Monitor Panchayat operations and completed survey activity." />
+      {error ? <Notice kind="error" onDismiss={() => setError("")}>{error}</Notice> : null}
+      <section className="production-metrics">
+        {[
+          { label: "Panchayats", value: metrics.panchayats, icon: Building2, tone: "blue" },
+          { label: "Active Panchayats", value: metrics.active, icon: Activity, tone: "teal" },
+          { label: "Completed surveys", value: metrics.surveys, icon: ClipboardCheck, tone: "green" },
+          { label: "Completed today", value: metrics.today, icon: CalendarDays, tone: "amber" },
+        ].map(({ label, value, icon: Icon, tone }) => (
+          <article className="production-metric-card" key={label}>
+            <div className={`production-metric-icon production-metric-icon-${tone}`}><Icon size={19} /></div>
+            <div><span>{label}</span><strong>{value}</strong></div>
+          </article>
         ))}
       </section>
-      <nav style={{ maxWidth: 1100, margin: "0 auto", display: "flex", flexWrap: "wrap", gap: 8 }}>
-        <a className="button button-secondary" href="/admin/panchayats">Panchayats</a>
-        <a className="button button-secondary" href="/admin/questions">Questions</a>
-        <a className="button button-secondary" href="/admin/surveys">Survey results</a>
-        <a className="button button-secondary" href="/admin/map">Location map</a>
-        <a className="button button-secondary" href="/admin/recordings">Audio recordings</a>
-        <a className="button button-secondary" href="/admin/export">CSV export</a>
-        <a className="button button-secondary" href="/admin/settings">Settings</a>
-      </nav>
-    </main>
+      <section className="production-panel">
+        <div className="production-panel-heading"><div><p className="eyebrow">WORKSPACE</p><h2>Program operations</h2></div></div>
+        {metrics.surveys === 0 ? <EmptyState title="No completed surveys yet" description="Survey submissions will appear here once field operators synchronize them." action={<a className="button button-secondary" href="/admin/surveys">View survey results</a>} /> : (
+          <div className="production-overview-empty"><strong>{metrics.surveys}</strong><span>completed survey submissions</span><a className="button button-primary" href="/admin/surveys">View survey results</a></div>
+        )}
+      </section>
+    </ProductionShell>
   );
 }

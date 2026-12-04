@@ -1,10 +1,49 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
+const corsBaseHeaders = {
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Max-Age": "86400",
+  Vary: "Origin",
 };
+
+function isLocalDevelopmentOrigin(origin: string): boolean {
+  try {
+    const url = new URL(origin);
+    return url.origin === origin
+      && url.protocol === "http:"
+      && ["localhost", "127.0.0.1", "::1"].includes(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function getCorsSettings(origin: string | null) {
+  const allowLocalhost = Deno.env.get("PANCHAYAT_ADMIN_ALLOW_LOCALHOST") === "true";
+  const configuredOrigins = (Deno.env.get("PANCHAYAT_ADMIN_ALLOWED_ORIGINS") ?? "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter((value) => {
+      try {
+        const url = new URL(value);
+        return url.origin === value
+          && (url.protocol === "https:" || (allowLocalhost && isLocalDevelopmentOrigin(value)));
+      } catch {
+        return false;
+      }
+    });
+  const allowed = origin === null
+    || configuredOrigins.includes(origin)
+    || (allowLocalhost && isLocalDevelopmentOrigin(origin));
+
+  return {
+    allowed,
+    headers: {
+      ...corsBaseHeaders,
+      ...(origin && allowed ? { "Access-Control-Allow-Origin": origin } : {}),
+    },
+  };
+}
 
 function getDefaultApiKey(variableName: string): string | undefined {
   const rawKeys = Deno.env.get(variableName);
@@ -15,8 +54,16 @@ function getDefaultApiKey(variableName: string): string | undefined {
 }
 
 Deno.serve(async (req) => {
+  const cors = getCorsSettings(req.headers.get("Origin"));
+  if (!cors.allowed) {
+    return new Response(JSON.stringify({ error: "Origin is not allowed" }), {
+      status: 403,
+      headers: { ...cors.headers, "Content-Type": "application/json" },
+    });
+  }
+
   if (req.method === "OPTIONS") {
-    return new Response("ok", { headers: corsHeaders });
+    return new Response(null, { status: 204, headers: cors.headers });
   }
 
   try {
@@ -41,13 +88,17 @@ Deno.serve(async (req) => {
     });
     const { data: profile, error: profileError } = await admin
       .from("profiles")
-      .select("role,panchayat_id")
+      .select("role,panchayat_id,is_active")
       .eq("id", userData.user.id)
       .single();
-    if (profileError || !["super_admin", "admin", "panchayat_admin"].includes(profile?.role || "")) {
+    if (
+      profileError ||
+      profile?.is_active !== true ||
+      !["super_admin", "panchayat_admin"].includes(profile?.role || "")
+    ) {
       return new Response(JSON.stringify({ error: "Administrative access required" }), {
         status: 403,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
+        headers: { ...cors.headers, "Content-Type": "application/json" },
       });
     }
 
@@ -60,38 +111,80 @@ Deno.serve(async (req) => {
       if (!panchayatId) throw new Error("Panchayat ID is required");
       if (profile.role === "super_admin") return true;
       if (profile.role === "panchayat_admin") {
-        return profile.panchayat_id === panchayatId;
-      }
-      if (profile.role === "admin") {
-        const { data: assignment, error: assignmentError } = await service
-          .from("admin_panchayat_assignments")
-          .select("panchayat_id")
-          .eq("profile_id", userData.user.id)
-          .eq("panchayat_id", panchayatId)
+        if (!profile.panchayat_id || profile.panchayat_id !== panchayatId) return false;
+        const { data: panchayat, error: panchayatError } = await service
+          .from("panchayats")
+          .select("is_active")
+          .eq("id", profile.panchayat_id)
           .maybeSingle();
-        if (assignmentError) throw assignmentError;
-        return Boolean(assignment);
+        if (panchayatError) throw panchayatError;
+        return panchayat?.is_active === true;
       }
       return false;
     }
+    async function authorizePanchayatAccountManagement(panchayatId: string) {
+      if (profile.role === "panchayat_admin") {
+        throw new Error("Panchayat Administrators may manage Survey Operators only");
+      }
+      if (!(await getAssignablePanchayat(panchayatId))) {
+        throw new Error("Panchayat is outside the caller's authorized scope");
+      }
+    }
     async function audit(actionName: string, entityType: string | null, entityId: string | null, metadata: unknown = {}) {
-      await service.from("admin_audit_logs").insert({
+      const { error: auditError } = await service.from("admin_audit_logs").insert({
         actor_id: userData.user.id,
         action: actionName,
         entity_type: entityType,
         entity_id: entityId,
         metadata,
       });
+      if (auditError) {
+        console.error("The administrative action could not be recorded in the audit log", auditError);
+        throw new Error("The action could not be fully confirmed because its audit record was not saved.");
+      }
+    }
+    async function cleanupIncompleteAccount(
+      accountId: string,
+      panchayatId: string | null,
+      removePanchayat: boolean,
+    ) {
+      const failures: { step: string; error: unknown }[] = [];
+      if (panchayatId && removePanchayat) {
+        const { error } = await service
+          .from("panchayats")
+          .update({ is_active: false })
+          .eq("id", panchayatId);
+        if (error) failures.push({ step: "disable_panchayat", error });
+      }
+
+      const { error: profileError } = await service
+        .from("profiles")
+        .update({ is_active: false })
+        .eq("id", accountId);
+      if (profileError) failures.push({ step: "deactivate_profile", error: profileError });
+
+      const { error: banError } = await service.auth.admin.updateUserById(accountId, {
+        ban_duration: "876000h",
+      });
+      if (banError) failures.push({ step: "ban_auth_user", error: banError });
+
+      if (panchayatId && removePanchayat) {
+        const { error } = await service
+          .from("panchayats")
+          .delete()
+          .eq("id", panchayatId);
+        if (error) failures.push({ step: "delete_panchayat", error });
+      }
+
+      const { error: deleteUserError } = await service.auth.admin.deleteUser(accountId);
+      if (deleteUserError) failures.push({ step: "delete_auth_user", error: deleteUserError });
+      return failures;
     }
     async function canManageTargetProfile(targetProfile: { role: string; panchayat_id: string | null }) {
       if (targetProfile.role === "super_admin") return profile.role === "super_admin";
       if (targetProfile.role === "admin") return profile.role === "super_admin";
       if (targetProfile.role === "panchayat_admin") {
-        if (profile.role === "super_admin") return true;
-        if (profile.role === "admin" && targetProfile.panchayat_id) {
-          return await getAssignablePanchayat(targetProfile.panchayat_id);
-        }
-        return false;
+        return profile.role === "super_admin";
       }
       if (targetProfile.role === "panchayat") {
         return targetProfile.panchayat_id
@@ -99,6 +192,281 @@ Deno.serve(async (req) => {
           : false;
       }
       return false;
+    }
+
+    if (action === "list_registration_requests") {
+      if (profile.role !== "super_admin") {
+        throw new Error("Only a Super Admin may review registration requests");
+      }
+      const page = Number(body.page ?? 1);
+      if (!Number.isInteger(page) || page < 1 || page > 10000) {
+        throw new Error("A valid registration request page is required");
+      }
+      const { data: requests, count, error: requestError } = await service
+        .from("registration_requests")
+        .select("id,full_name,email,phone,requested_panchayat_name,message,created_at", { count: "exact" })
+        .eq("status", "pending")
+        .order("created_at", { ascending: true })
+        .range((page - 1) * 50, page * 50 - 1);
+      if (requestError) throw requestError;
+
+      return new Response(JSON.stringify({
+        requests: requests ?? [],
+        page,
+        page_size: 50,
+        total: count ?? 0,
+      }), {
+        headers: { ...cors.headers, "Content-Type": "application/json" },
+      });
+    }
+
+    if (action === "review_registration_request") {
+      if (profile.role !== "super_admin") {
+        throw new Error("Only a Super Admin may review registration requests");
+      }
+      const requestId = String(body.request_id || "");
+      const decision = String(body.decision || "");
+      const decisionNote = typeof body.decision_note === "string"
+        ? body.decision_note.trim()
+        : "";
+      if (!requestId || !["approve", "reject"].includes(decision)) {
+        throw new Error("A registration request and valid decision are required");
+      }
+      if (decisionNote.length > 1000) {
+        throw new Error("Decision notes must be 1000 characters or fewer");
+      }
+
+      const { data: request, error: requestError } = await service
+        .from("registration_requests")
+        .select("id,full_name,email,status")
+        .eq("id", requestId)
+        .eq("status", "pending")
+        .maybeSingle();
+      if (requestError) throw requestError;
+      if (!request) throw new Error("Registration request was not found or has already been reviewed");
+
+      const role = String(body.role || "");
+      const panchayatId = typeof body.panchayat_id === "string" && body.panchayat_id.trim()
+        ? body.panchayat_id.trim()
+        : null;
+      if (decision === "approve") {
+        if (!["super_admin", "panchayat_admin", "panchayat"].includes(role)) {
+          throw new Error("Select one of the three authorized application roles");
+        }
+        if (role === "super_admin" && panchayatId !== null) {
+          throw new Error("Super Admin accounts cannot be assigned to a Panchayat");
+        }
+        if (role !== "super_admin") {
+          if (!panchayatId) throw new Error("Select an active Panchayat for this account");
+          const { data: panchayat, error: panchayatError } = await service
+            .from("panchayats")
+            .select("id")
+            .eq("id", panchayatId)
+            .eq("is_active", true)
+            .maybeSingle();
+          if (panchayatError) throw panchayatError;
+          if (!panchayat) throw new Error("Select an active Panchayat for this account");
+        }
+      }
+
+      const { data: reviewClaimId, error: claimError } = await service.rpc(
+        "claim_registration_request",
+        { p_request_id: requestId },
+      );
+      if (claimError) throw claimError;
+      if (typeof reviewClaimId !== "string" || !reviewClaimId) {
+        throw new Error("The registration request could not be claimed for review");
+      }
+
+      if (decision === "reject") {
+        const { error: reviewError } = await service.rpc("finalize_registration_request", {
+          p_request_id: requestId,
+          p_claim_id: reviewClaimId,
+          p_reviewer_id: userData.user.id,
+          p_account_id: null,
+          p_decision: "rejected",
+          p_assigned_role: null,
+          p_assigned_panchayat_id: null,
+          p_decision_note: decisionNote || null,
+        });
+        if (reviewError) {
+          const { error: releaseError } = await service.rpc("release_registration_request_claim", {
+            p_request_id: requestId,
+            p_claim_id: reviewClaimId,
+          });
+          if (releaseError) {
+            console.error("Could not release the registration review claim after rejection failed", releaseError);
+            throw new Error("The rejection was not saved and the request could not be released for retry. Contact a Super Admin.");
+          }
+          throw reviewError;
+        }
+        return new Response(JSON.stringify({ success: true, request_id: requestId, decision }), {
+          headers: { ...cors.headers, "Content-Type": "application/json" },
+        });
+      }
+
+      const { data: priorInviteId, error: priorInviteError } = await service.rpc(
+        "find_registration_invited_identity",
+        { p_request_id: requestId },
+      );
+      if (priorInviteError) throw priorInviteError;
+
+      let invitedUserId: string;
+      let createdInvitedUser = false;
+      if (typeof priorInviteId === "string" && priorInviteId) {
+        const { data: priorInvite, error: priorInviteLookupError } = await service.auth.admin.getUserById(priorInviteId);
+        if (priorInviteLookupError) throw priorInviteLookupError;
+        if (
+          !priorInvite.user
+          || priorInvite.user.email?.toLowerCase() !== request.email.toLowerCase()
+          || priorInvite.user.user_metadata?.registration_request_id !== requestId
+        ) {
+          throw new Error("The earlier registration invitation could not be verified; contact a Super Admin before retrying.");
+        }
+        invitedUserId = priorInvite.user.id;
+      } else {
+        const requestOrigin = req.headers.get("Origin");
+        const inviteOptions: { data: Record<string, string>; redirectTo?: string } = {
+          data: {
+            full_name: request.full_name,
+            registration_request_id: requestId,
+          },
+        };
+        if (requestOrigin) inviteOptions.redirectTo = `${requestOrigin}/auth/update-password`;
+        const { data: inviteData, error: inviteError } = await service.auth.admin.inviteUserByEmail(
+          request.email,
+          inviteOptions,
+        );
+        if (inviteError || !inviteData.user) {
+          const { error: releaseError } = await service.rpc("release_registration_request_claim", {
+            p_request_id: requestId,
+            p_claim_id: reviewClaimId,
+          });
+          if (releaseError) {
+            console.error("Could not release the registration review claim after invitation failed", releaseError);
+            throw new Error("The invitation failed and the request could not be released for retry. Contact a Super Admin.");
+          }
+          throw inviteError || new Error("The registration invite could not be created");
+        }
+        invitedUserId = inviteData.user.id;
+        createdInvitedUser = true;
+      }
+
+      const { error: reviewError } = await service.rpc("finalize_registration_request", {
+        p_request_id: requestId,
+        p_claim_id: reviewClaimId,
+        p_reviewer_id: userData.user.id,
+        p_account_id: invitedUserId,
+        p_decision: "approved",
+        p_assigned_role: role,
+        p_assigned_panchayat_id: panchayatId,
+        p_decision_note: decisionNote || null,
+      });
+      if (reviewError) {
+        const { data: renewed, error: renewalError } = await service.rpc(
+          "renew_registration_request_claim",
+          { p_request_id: requestId, p_claim_id: reviewClaimId },
+        );
+        if (renewalError || renewed !== true) {
+          if (renewalError) {
+            console.error("Could not verify ownership of the registration claim after finalization failed", renewalError);
+          }
+          throw new Error("Approval was not finalized. The invited identity was left untouched because this request's claim is no longer active; a Super Admin must reconcile the Auth identity before retrying.");
+        }
+
+        if (createdInvitedUser) {
+          const { error: cleanupError } = await service.auth.admin.deleteUser(invitedUserId);
+          if (cleanupError) {
+            console.error("Could not remove the invited identity after registration approval failed", cleanupError);
+            throw new Error("Approval could not be finalized and the invited identity could not be removed. The claim will expire for recovery; a Super Admin must reconcile the Auth identity before retrying.");
+          }
+        }
+        const { error: releaseError } = await service.rpc("release_registration_request_claim", {
+          p_request_id: requestId,
+          p_claim_id: reviewClaimId,
+        });
+        if (releaseError) {
+          console.error("Could not release the registration review claim after finalization failed", releaseError);
+          throw new Error("Approval failed and the request could not be released for retry. Its claim will expire; contact a Super Admin if it remains blocked.");
+        }
+        throw reviewError;
+      }
+
+      return new Response(JSON.stringify({
+        success: true,
+        request_id: requestId,
+        account_id: invitedUserId,
+        decision,
+      }), {
+        headers: { ...cors.headers, "Content-Type": "application/json" },
+      });
+    }
+
+    if (action === "list_accounts") {
+      const page = Number(body.page ?? 1);
+      if (!Number.isInteger(page) || page < 1 || page > 10000) {
+        throw new Error("A valid account page is required");
+      }
+
+      let accountQuery = service
+        .from("profiles")
+        .select("id,role,panchayat_id,is_active,created_at", { count: "exact" })
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: true })
+        .range((page - 1) * 50, page * 50 - 1);
+
+      if (profile.role === "panchayat_admin") {
+        if (!profile.panchayat_id || !(await getAssignablePanchayat(profile.panchayat_id))) {
+          throw new Error("An active assigned Panchayat is required to manage operators");
+        }
+        accountQuery = accountQuery
+          .eq("role", "panchayat")
+          .eq("panchayat_id", profile.panchayat_id);
+      } else {
+        accountQuery = accountQuery.in("role", [
+          "super_admin",
+          "panchayat_admin",
+          "panchayat",
+          "admin",
+        ]);
+      }
+
+      const { data: accounts, count, error: accountError } = await accountQuery;
+      if (accountError) throw accountError;
+
+      const listedAccounts: Array<{
+        id: string;
+        role: string;
+        panchayat_id: string | null;
+        is_active: boolean;
+        created_at: string;
+        username: string;
+      }> = [];
+      const accountRows = accounts ?? [];
+      for (let offset = 0; offset < accountRows.length; offset += 10) {
+        const batch = await Promise.all(accountRows.slice(offset, offset + 10).map(async (account) => {
+          const { data: authData, error: authError } = await service.auth.admin.getUserById(account.id);
+          if (authError) throw authError;
+          const authUser = authData.user;
+          const username = authUser.user_metadata?.username;
+          return {
+            ...account,
+            username: typeof username === "string" && username.trim()
+              ? username
+              : authUser.email ?? account.id,
+          };
+        }));
+        listedAccounts.push(...batch);
+      }
+
+      return new Response(JSON.stringify({
+        accounts: listedAccounts,
+        page,
+        page_size: 50,
+        total: count ?? 0,
+      }), {
+        headers: { ...cors.headers, "Content-Type": "application/json" },
+      });
     }
 
     if (action === "create") {
@@ -138,23 +506,27 @@ Deno.serve(async (req) => {
 
         const { error: profileError } = await service
           .from("profiles")
-          .insert({ id: authData.user.id, role: "panchayat", panchayat_id: panchayat.id });
+          .insert({
+            id: authData.user.id,
+            role: "panchayat",
+            panchayat_id: panchayat.id,
+            is_active: true,
+          });
         if (profileError) throw profileError;
         await audit("create_panchayat", "panchayat", panchayat.id, { name, username });
 
         return new Response(JSON.stringify({ panchayat }), {
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
+          headers: { ...cors.headers, "Content-Type": "application/json" },
         });
       } catch (error) {
-        if (panchayatId) {
-          const { error: deletePanchayatError } = await service
-            .from("panchayats")
-            .delete()
-            .eq("id", panchayatId);
-          if (deletePanchayatError) console.error("Could not clean up incomplete Panchayat account", deletePanchayatError);
+        try {
+          const cleanupFailures = await cleanupIncompleteAccount(authData.user.id, panchayatId, true);
+          if (cleanupFailures.length) {
+            console.error("Incomplete Panchayat account cleanup was not fully successful", cleanupFailures);
+          }
+        } catch (cleanupError) {
+          console.error("Incomplete Panchayat account cleanup could not be completed", cleanupError);
         }
-        const { error: deleteUserError } = await service.auth.admin.deleteUser(authData.user.id);
-        if (deleteUserError) console.error("Could not clean up incomplete authentication user", deleteUserError);
         throw error;
       }
     }
@@ -167,16 +539,13 @@ Deno.serve(async (req) => {
       if (!/^[a-z0-9._-]{3,100}$/.test(username) || password.length < 8) {
         throw new Error("A valid username and 8-character password are required");
       }
-      if (!["super_admin", "admin", "panchayat_admin", "panchayat"].includes(role)) {
+      if (!["super_admin", "panchayat_admin", "panchayat"].includes(role)) {
         throw new Error("Invalid account role");
       }
       if (role === "super_admin" && profile.role !== "super_admin") {
         throw new Error("Only a Super Admin may create another Super Admin");
       }
-      if (role === "admin" && profile.role !== "super_admin") {
-        throw new Error("Only a Super Admin may create an Admin");
-      }
-      if (role === "panchayat_admin" && profile.role !== "super_admin" && profile.role !== "admin") {
+      if (role === "panchayat_admin" && profile.role !== "super_admin") {
         throw new Error("Panchayat Administrators cannot create other Panchayat Administrators");
       }
       if (role === "panchayat" || role === "panchayat_admin") {
@@ -202,29 +571,44 @@ Deno.serve(async (req) => {
             id: authData.user.id,
             role,
             panchayat_id: role === "panchayat" || role === "panchayat_admin" ? panchayatId : null,
+            is_active: true,
           });
         if (profileInsertError) throw profileInsertError;
 
         if (role === "panchayat") {
-          const { data: panchayat } = await service
+          const { data: panchayat, error: panchayatError } = await service
             .from("panchayats")
             .select("auth_user_id")
             .eq("id", panchayatId)
             .maybeSingle();
+          if (panchayatError) throw panchayatError;
+          if (!panchayat) throw new Error("Assigned Panchayat was not found");
           if (panchayat && !panchayat.auth_user_id) {
-            await service
+            const { error: linkError } = await service
               .from("panchayats")
               .update({ auth_user_id: authData.user.id })
               .eq("id", panchayatId);
+            if (linkError) throw linkError;
           }
         }
 
         await audit("create_account", "profile", authData.user.id, { role, panchayat_id: panchayatId || null });
         return new Response(JSON.stringify({ success: true, user_id: authData.user.id }), {
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
+          headers: { ...cors.headers, "Content-Type": "application/json" },
         });
       } catch (error) {
-        await service.auth.admin.deleteUser(authData.user.id);
+        try {
+          const cleanupFailures = await cleanupIncompleteAccount(
+            authData.user.id,
+            role === "panchayat" ? panchayatId : null,
+            false,
+          );
+          if (cleanupFailures.length) {
+            console.error("Incomplete account cleanup was not fully successful", cleanupFailures);
+          }
+        } catch (cleanupError) {
+          console.error("Incomplete account cleanup could not be completed", cleanupError);
+        }
         throw error;
       }
     }
@@ -247,7 +631,7 @@ Deno.serve(async (req) => {
       if (updateError) throw updateError;
       await audit("reset_account_password", "profile", accountId, {});
       return new Response(JSON.stringify({ success: true }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
+        headers: { ...cors.headers, "Content-Type": "application/json" },
       });
     }
 
@@ -262,15 +646,43 @@ Deno.serve(async (req) => {
         .eq("id", accountId)
         .single();
       if (targetError || !targetProfile) throw targetError || new Error("Account not found");
-      if (accountId === userData.user.id) throw new Error("The current account cannot be disabled through this action");
+      if (accountId === userData.user.id) throw new Error("The current account cannot be changed through this action");
+      if (targetProfile.role === "admin" && body.is_active) {
+        throw new Error("Legacy administrator accounts cannot be reactivated without a separately reviewed role migration");
+      }
       if (!(await canManageTargetProfile(targetProfile))) throw new Error("Account is outside the caller's authorized scope");
-      const { error: updateError } = await service.auth.admin.updateUserById(accountId, {
-        ban_duration: body.is_active ? "none" : "876000h",
-      });
-      if (updateError) throw updateError;
+
+      if (body.is_active) {
+        const { error: authError } = await service.auth.admin.updateUserById(accountId, {
+          ban_duration: "none",
+        });
+        if (authError) throw authError;
+
+        const { error: profileError } = await service
+          .from("profiles")
+          .update({ is_active: true })
+          .eq("id", accountId)
+          .select("id")
+          .single();
+        if (profileError) throw profileError;
+      } else {
+        const { error: profileError } = await service
+          .from("profiles")
+          .update({ is_active: false })
+          .eq("id", accountId)
+          .select("id")
+          .single();
+        if (profileError) throw profileError;
+
+        const { error: authError } = await service.auth.admin.updateUserById(accountId, {
+          ban_duration: "876000h",
+        });
+        if (authError) throw authError;
+      }
+
       await audit("set_account_active", "profile", accountId, { is_active: body.is_active });
       return new Response(JSON.stringify({ success: true }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
+        headers: { ...cors.headers, "Content-Type": "application/json" },
       });
     }
 
@@ -292,7 +704,7 @@ Deno.serve(async (req) => {
         throw new Error("Target profile is not an Admin");
       }
       for (const panchayatId of panchayatIds) {
-        if (profile.role === "admin" && !(await getAssignablePanchayat(panchayatId))) {
+        if (!(await getAssignablePanchayat(panchayatId))) {
           throw new Error("Panchayat is outside the caller's authorized scope");
         }
       }
@@ -311,7 +723,7 @@ Deno.serve(async (req) => {
       }
       await audit("assign_admin_panchayats", "profile", adminProfileId, { panchayat_ids: panchayatIds });
       return new Response(JSON.stringify({ success: true }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
+        headers: { ...cors.headers, "Content-Type": "application/json" },
       });
     }
 
@@ -321,9 +733,7 @@ Deno.serve(async (req) => {
       if (!panchayatId || password.length < 8) {
         throw new Error("Panchayat ID and an 8-character password are required");
       }
-      if (!(await getAssignablePanchayat(panchayatId))) {
-        throw new Error("Panchayat is outside the caller's authorized scope");
-      }
+      await authorizePanchayatAccountManagement(panchayatId);
       const { data: panchayat, error } = await service
         .from("panchayats")
         .select("auth_user_id")
@@ -338,7 +748,7 @@ Deno.serve(async (req) => {
       if (updateError) throw updateError;
       await audit("reset_password", "panchayat", panchayatId, {});
       return new Response(JSON.stringify({ success: true }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
+        headers: { ...cors.headers, "Content-Type": "application/json" },
       });
     }
 
@@ -349,9 +759,7 @@ Deno.serve(async (req) => {
       if (!panchayatId || name.length < 2 || !/^[a-z0-9._-]{3,100}$/.test(username)) {
         throw new Error("Panchayat ID, name and a valid username are required");
       }
-      if (!(await getAssignablePanchayat(panchayatId))) {
-        throw new Error("Panchayat is outside the caller's authorized scope");
-      }
+      await authorizePanchayatAccountManagement(panchayatId);
       const { data: panchayat, error } = await service
         .from("panchayats")
         .update({ name, username })
@@ -368,7 +776,7 @@ Deno.serve(async (req) => {
       }
       await audit("update_panchayat", "panchayat", panchayatId, { name, username });
       return new Response(JSON.stringify({ panchayat }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
+        headers: { ...cors.headers, "Content-Type": "application/json" },
       });
     }
 
@@ -377,33 +785,63 @@ Deno.serve(async (req) => {
       if (!panchayatId || typeof body.is_active !== "boolean") {
         throw new Error("Panchayat ID and a boolean active status are required");
       }
-      if (!(await getAssignablePanchayat(panchayatId))) {
-        throw new Error("Panchayat is outside the caller's authorized scope");
-      }
+      await authorizePanchayatAccountManagement(panchayatId);
       const isActive = body.is_active;
-      const { data: panchayat, error } = await service
+      // This organization-wide switch must not change any profile's individual activity flag.
+      const { data: panchayat, error: panchayatError } = await service
         .from("panchayats")
-        .update({ is_active: isActive })
-        .eq("id", panchayatId)
         .select("auth_user_id")
+        .eq("id", panchayatId)
         .single();
-      if (error) throw error;
-      if (panchayat?.auth_user_id) {
-        const { error: authUpdateError } = await service.auth.admin.updateUserById(panchayat.auth_user_id, {
-          ban_duration: isActive ? "none" : "876000h",
-        });
-        if (authUpdateError) {
-          const { error: rollbackError } = await service
-            .from("panchayats")
-            .update({ is_active: !isActive })
-            .eq("id", panchayatId);
-          if (rollbackError) console.error("Could not roll back Panchayat active status", rollbackError);
-          throw authUpdateError;
+      if (panchayatError) throw panchayatError;
+
+      if (isActive) {
+        if (panchayat.auth_user_id) {
+          const { data: linkedProfile, error: linkedProfileError } = await service
+            .from("profiles")
+            .select("is_active")
+            .eq("id", panchayat.auth_user_id)
+            .maybeSingle();
+          if (linkedProfileError) throw linkedProfileError;
+          if (!linkedProfile) throw new Error("Linked Panchayat profile was not found");
+
+          if (linkedProfile.is_active) {
+            const { error: authUpdateError } = await service.auth.admin.updateUserById(panchayat.auth_user_id, {
+              ban_duration: "none",
+            });
+            if (authUpdateError) throw authUpdateError;
+          }
+        }
+
+        const { error: panchayatUpdateError } = await service
+          .from("panchayats")
+          .update({ is_active: true })
+          .eq("id", panchayatId)
+          .select("id")
+          .single();
+        if (panchayatUpdateError) throw panchayatUpdateError;
+      } else {
+        const { error: panchayatUpdateError } = await service
+          .from("panchayats")
+          .update({ is_active: false })
+          .eq("id", panchayatId)
+          .select("id")
+          .single();
+        if (panchayatUpdateError) throw panchayatUpdateError;
+
+        if (panchayat.auth_user_id) {
+          const { error: authUpdateError } = await service.auth.admin.updateUserById(panchayat.auth_user_id, {
+            ban_duration: "876000h",
+          });
+          if (authUpdateError) {
+            console.error("Panchayat remains inactive because its linked Auth account could not be banned", authUpdateError);
+            throw authUpdateError;
+          }
         }
       }
       await audit("set_panchayat_active", "panchayat", panchayatId, { is_active: isActive });
       return new Response(JSON.stringify({ success: true }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
+        headers: { ...cors.headers, "Content-Type": "application/json" },
       });
     }
 
@@ -411,7 +849,7 @@ Deno.serve(async (req) => {
   } catch (error) {
     return new Response(
       JSON.stringify({ error: error instanceof Error ? error.message : "Unknown error" }),
-      { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      { status: 400, headers: { ...cors.headers, "Content-Type": "application/json" } },
     );
   }
 });

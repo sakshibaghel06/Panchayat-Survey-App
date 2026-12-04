@@ -1,24 +1,32 @@
 import { createClient, type SupabaseClient as SupabaseClientType } from '@supabase/supabase-js';
+import { getSupabaseConfigurationError } from "@/lib/supabase-config";
 
-export const isSupabaseConfigured = Boolean(
-  process.env.NEXT_PUBLIC_SUPABASE_URL
-  && process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
-  && !process.env.NEXT_PUBLIC_SUPABASE_URL.includes('YOUR_PROJECT_REF')
-  && !process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY.includes('YOUR_SUPABASE'),
+const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+const publishableKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+
+export const supabaseConfigurationError = getSupabaseConfigurationError(
+  supabaseUrl,
+  publishableKey,
+  anonKey,
 );
+export const isSupabaseConfigured = supabaseConfigurationError === null;
 
 let client: SupabaseClientType | null = null;
 
 export function getSupabaseClient(): SupabaseClientType {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  if (!url || !anonKey) {
-    throw new Error('Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY in admin/.env.local.');
+  const key = publishableKey?.trim() || anonKey?.trim();
+  if (!isSupabaseConfigured || !supabaseUrl?.trim() || !key) {
+    throw new Error(supabaseConfigurationError ?? "Supabase configuration is incomplete.");
   }
   if (!client) {
-    client = createClient(url, anonKey, {
-      auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
-    });
+    client = createClient(
+      supabaseUrl.trim(),
+      key,
+      {
+        auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
+      },
+    );
   }
   return client;
 }

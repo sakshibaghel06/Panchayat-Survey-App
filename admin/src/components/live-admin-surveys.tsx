@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { getSupabaseClient, isSupabaseConfigured } from "@/lib/supabase";
+import { ReportPagination } from "@/components/report-pagination";
+import { getReportDateBounds, getReportRange, REPORT_PAGE_SIZE } from "@/lib/report-query";
 
 type SurveyRow = {
   id: string;
@@ -17,12 +19,21 @@ type SurveyRow = {
 };
 
 type PanchayatRow = { id: string; name: string };
+type QuestionSnapshot = {
+  text: string;
+  option_1: string | null;
+  option_2: string | null;
+  option_3: string | null;
+  option_4: string | null;
+};
 type AnswerRow = {
   survey_id: string;
   question_id: string;
+  question_version_id: string | null;
   text_value: string | null;
   selected_option: number | null;
-  questions: { text: string; option_1: string | null; option_2: string | null; option_3: string | null; option_4: string | null } | null;
+  questions: QuestionSnapshot | null;
+  question_versions: (QuestionSnapshot & { version_number: number }) | null;
 };
 
 function csvCell(value: string | number | boolean | null | undefined): string {
@@ -43,44 +54,87 @@ export function LiveAdminSurveys() {
   const [dateTo, setDateTo] = useState("");
   const [status, setStatus] = useState("");
   const [selected, setSelected] = useState<SurveyRow | null>(null);
+  const [page, setPage] = useState(0);
+  const [total, setTotal] = useState(0);
+  const [reload, setReload] = useState(0);
 
   useEffect(() => {
+    let active = true;
+    void (async () => {
+      if (!isSupabaseConfigured) throw new Error("Supabase is not configured.");
+      const { data, error: panchayatError } = await getSupabaseClient()
+        .from("panchayats")
+        .select("id,name")
+        .order("name");
+      if (panchayatError) throw panchayatError;
+      if (active) setPanchayats((data ?? []) as PanchayatRow[]);
+    })().catch((caught) => {
+      if (!active) return;
+      setError(caught instanceof Error ? caught.message : "Could not load Panchayat filters.");
+      setLoading(false);
+    });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
     const timer = window.setTimeout(() => {
+      setLoading(true);
+      setError("");
       void (async () => {
-        if (!isSupabaseConfigured) throw new Error("Supabase is not configured.");
-        const supabase = getSupabaseClient();
-        const [surveyResult, panchayatResult, answerResult] = await Promise.all([
-          supabase.from("surveys").select("id,panchayat_id,started_at,finished_at,latitude,longitude,accuracy_m,audio_path,sync_status,client_submission_id").order("finished_at", { ascending: false }),
-          supabase.from("panchayats").select("id,name").order("name"),
-          supabase.from("answers").select("survey_id,question_id,text_value,selected_option,questions(text,option_1,option_2,option_3,option_4)"),
-        ]);
-        if (surveyResult.error) throw surveyResult.error;
-        if (panchayatResult.error) throw panchayatResult.error;
-        if (answerResult.error) throw answerResult.error;
-        setSurveys((surveyResult.data ?? []) as SurveyRow[]);
-        setPanchayats((panchayatResult.data ?? []) as PanchayatRow[]);
-        setAnswers((answerResult.data ?? []) as unknown as AnswerRow[]);
-        setLoading(false);
+      if (!isSupabaseConfigured) throw new Error("Supabase is not configured.");
+      const supabase = getSupabaseClient();
+      const { from, to } = getReportRange(page);
+      const dateBounds = getReportDateBounds(dateFrom, dateTo);
+      let surveyQuery = supabase
+        .from("surveys")
+        .select("id,panchayat_id,started_at,finished_at,latitude,longitude,accuracy_m,audio_path,sync_status,client_submission_id", { count: "exact" })
+        .order("finished_at", { ascending: false, nullsFirst: false })
+        .range(from, to);
+      if (panchayatId) surveyQuery = surveyQuery.eq("panchayat_id", panchayatId);
+      if (dateBounds.from) surveyQuery = surveyQuery.gte("finished_at", dateBounds.from);
+      if (dateBounds.toExclusive) surveyQuery = surveyQuery.lt("finished_at", dateBounds.toExclusive);
+      if (status) surveyQuery = surveyQuery.eq("sync_status", status);
+      const { data: surveyData, count, error: surveyError } = await surveyQuery;
+      if (surveyError) throw surveyError;
+      const surveyRows = (surveyData ?? []) as SurveyRow[];
+      const answerResult = surveyRows.length
+        ? await supabase
+          .from("answers")
+          .select("survey_id,question_id,question_version_id,text_value,selected_option,questions(text,option_1,option_2,option_3,option_4),question_versions!answers_question_version_question_fk(version_number,text,option_1,option_2,option_3,option_4)")
+          .in("survey_id", surveyRows.map((survey) => survey.id))
+        : { data: [], error: null };
+      if (answerResult.error) throw answerResult.error;
+      if (!active) return;
+      setSurveys(surveyRows);
+      setAnswers((answerResult.data ?? []) as unknown as AnswerRow[]);
+      setTotal(count ?? 0);
+      if (surveyRows.length === 0 && page > 0 && count !== null && page * REPORT_PAGE_SIZE >= count) {
+        setPage(Math.max(0, Math.ceil(count / REPORT_PAGE_SIZE) - 1));
+      }
+      setLoading(false);
       })().catch((caught) => {
+        if (!active) return;
+        setSurveys([]);
+        setAnswers([]);
+        setTotal(0);
         setError(caught instanceof Error ? caught.message : "Could not load survey results.");
         setLoading(false);
       });
     }, 0);
-    return () => window.clearTimeout(timer);
-  }, []);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [page, panchayatId, dateFrom, dateTo, status, reload]);
 
   const visible = useMemo(() => {
     const needle = search.trim().toLowerCase();
     return surveys.filter((survey) => {
       const panchayat = panchayats.find((row) => row.id === survey.panchayat_id);
-      const date = (survey.finished_at ?? survey.started_at).slice(0, 10);
-      return (!panchayatId || survey.panchayat_id === panchayatId)
-        && (!dateFrom || date >= dateFrom)
-        && (!dateTo || date <= dateTo)
-        && (!status || survey.sync_status === status)
-        && (!needle || [survey.id, survey.client_submission_id, panchayat?.name].some((value) => value?.toLowerCase().includes(needle)));
+      return !needle || [survey.id, survey.client_submission_id, panchayat?.name].some((value) => value?.toLowerCase().includes(needle));
     });
-  }, [surveys, panchayats, search, panchayatId, dateFrom, dateTo, status]);
+  }, [surveys, panchayats, search]);
 
   async function signedUrl(path: string) {
     try {
@@ -94,18 +148,19 @@ export function LiveAdminSurveys() {
   }
 
   function exportCsv() {
-    const header = ["Survey ID","Panchayat","Started","Finished","Latitude","Longitude","Accuracy","Question","Answer","Audio available","Sync status"];
+    const header = ["Survey ID","Panchayat","Started","Finished","Latitude","Longitude","Accuracy","Question","Question version","Answer","Audio available","Sync status"];
     const rows = visible.flatMap((survey) => {
       const panchayat = panchayats.find((row) => row.id === survey.panchayat_id)?.name ?? "Unknown";
       const surveyAnswers = answers.filter((answer) => answer.survey_id === survey.id);
       if (!surveyAnswers.length) {
-        return [[survey.id,panchayat,survey.started_at,survey.finished_at ?? "",survey.latitude,survey.longitude,survey.accuracy_m,"","",Boolean(survey.audio_path),"No private URL"]];
+        return [[survey.id,panchayat,survey.started_at,survey.finished_at ?? "",survey.latitude,survey.longitude,survey.accuracy_m,"","","",Boolean(survey.audio_path),"No private URL"]];
       }
       return surveyAnswers.map((answer) => {
-        const question = answer.questions;
+        const question = answer.question_versions ?? answer.questions;
         let result = answer.text_value ?? "";
         if (answer.selected_option && question) result = question[`option_${answer.selected_option}` as "option_1" | "option_2" | "option_3" | "option_4"] ?? String(answer.selected_option);
-        return [survey.id,panchayat,survey.started_at,survey.finished_at ?? "",survey.latitude,survey.longitude,survey.accuracy_m,question?.text ?? "",result,Boolean(survey.audio_path),survey.sync_status];
+        const questionLabel = question?.text ?? "";
+        return [survey.id,panchayat,survey.started_at,survey.finished_at ?? "",survey.latitude,survey.longitude,survey.accuracy_m,questionLabel,answer.question_versions?.version_number ?? "Version unavailable",result,Boolean(survey.audio_path),survey.sync_status];
       });
     });
     const csv = [header, ...rows].map((row) => row.map(csvCell).join(",")).join("\r\n");
@@ -124,18 +179,18 @@ export function LiveAdminSurveys() {
       <section style={{ maxWidth: 1100, margin: "0 auto" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
           <h1>Survey results</h1>
-          <button className="button button-secondary" onClick={exportCsv}>Export CSV</button>
+          <button className="button button-secondary" onClick={exportCsv} disabled={!visible.length}>Export this page</button>
         </div>
-        {error ? <p role="alert" style={{ color: "var(--red)" }}>{error}</p> : null}
+        {error ? <p role="alert" style={{ color: "var(--red)" }}>{error} <button className="button button-secondary" onClick={() => setReload((value) => value + 1)}>Try again</button></p> : null}
         <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 16 }}>
-          <input aria-label="Search surveys" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search survey or Panchayat" style={{ padding: 10, borderRadius: 8, border: "1px solid var(--line-strong)", minWidth: 220 }} />
-          <select aria-label="Filter Panchayat" value={panchayatId} onChange={(event) => setPanchayatId(event.target.value)} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--line-strong)" }}>
+          <input aria-label="Search this page" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search this page" style={{ padding: 10, borderRadius: 8, border: "1px solid var(--line-strong)", minWidth: 220 }} />
+          <select aria-label="Filter Panchayat" value={panchayatId} onChange={(event) => { setPanchayatId(event.target.value); setPage(0); }} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--line-strong)" }}>
             <option value="">All Panchayats</option>
             {panchayats.map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}
           </select>
-          <input aria-label="Start date" type="date" value={dateFrom} max={dateTo || undefined} onChange={(event) => setDateFrom(event.target.value)} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--line-strong)" }} />
-          <input aria-label="End date" type="date" value={dateTo} min={dateFrom || undefined} onChange={(event) => setDateTo(event.target.value)} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--line-strong)" }} />
-          <select aria-label="Filter submission status" value={status} onChange={(event) => setStatus(event.target.value)} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--line-strong)" }}>
+          <input aria-label="Start date" type="date" value={dateFrom} max={dateTo || undefined} onChange={(event) => { setDateFrom(event.target.value); setPage(0); }} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--line-strong)" }} />
+          <input aria-label="End date" type="date" value={dateTo} min={dateFrom || undefined} onChange={(event) => { setDateTo(event.target.value); setPage(0); }} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--line-strong)" }} />
+          <select aria-label="Filter submission status" value={status} onChange={(event) => { setStatus(event.target.value); setPage(0); }} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--line-strong)" }}>
             <option value="">All statuses</option>
             <option value="uploaded">Uploaded</option>
             <option value="pending">Pending</option>
@@ -158,8 +213,9 @@ export function LiveAdminSurveys() {
               </tr>
             ))}</tbody>
           </table>
-          {!visible.length ? <p style={{ padding: 18 }}>No survey results match the current filters.</p> : null}
+          {!visible.length ? <p style={{ padding: 18 }}>{surveys.length ? "No current-page surveys match this search." : "No survey results match the selected filters."}</p> : null}
         </div>
+        <ReportPagination page={page} pageSize={REPORT_PAGE_SIZE} total={total} onPageChange={setPage} />
         {selected ? (
           <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelected(null); }}>
             <section className="modal-card modal-card-narrow" role="dialog" aria-modal="true" aria-label="Survey details">
@@ -175,11 +231,11 @@ export function LiveAdminSurveys() {
               <section className="answer-section">
                 <div className="modal-section-heading"><h3>Responses</h3><span>{answers.filter((answer) => answer.survey_id === selected.id).length} answers</span></div>
                 {answers.filter((answer) => answer.survey_id === selected.id).map((answer) => {
-                  const question = answer.questions;
+                  const question = answer.question_versions ?? answer.questions;
                   const value = answer.selected_option && question
                     ? question[`option_${answer.selected_option}` as "option_1" | "option_2" | "option_3" | "option_4"] ?? String(answer.selected_option)
                     : answer.text_value ?? "No response";
-                  return <article className="answer-detail" key={`${answer.survey_id}-${answer.question_id}`}><h4>{question?.text ?? "Question unavailable"}</h4><p>{value}</p></article>;
+                  return <article className="answer-detail" key={`${answer.survey_id}-${answer.question_id}`}><h4>{question?.text ?? "Question unavailable"}{answer.question_versions ? ` (version ${answer.question_versions.version_number})` : " (legacy answer; historical question version unavailable)"}</h4><p>{value}</p></article>;
                 })}
               </section>
               {selected.audio_path ? <button className="button button-secondary" onClick={() => signedUrl(selected.audio_path!)}>Open authorized audio</button> : null}

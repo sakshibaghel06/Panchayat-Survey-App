@@ -1,0 +1,27 @@
+[1mdiff --git a/.env.example b/.env.example[m
+[1mindex 52aa4e1..e1bb79e 100644[m
+[1m--- a/.env.example[m
+[1m+++ b/.env.example[m
+[36m@@ -1,7 +1,7 @@[m
+ # Shared non-secret project identifiers[m
+[31m-NEXT_PUBLIC_SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co[m
+[31m-NEXT_PUBLIC_SUPABASE_ANON_KEY=YOUR_SUPABASE_ANON_KEY[m
+[32m+[m[32mNEXT_PUBLIC_SUPABASE_URL=[m
+[32m+[m[32mNEXT_PUBLIC_SUPABASE_ANON_KEY=[m
+ [m
+ # Mobile app: EXPO_PUBLIC variables are intentionally public client configuration.[m
+[31m-EXPO_PUBLIC_SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co[m
+[31m-EXPO_PUBLIC_SUPABASE_ANON_KEY=YOUR_SUPABASE_ANON_KEY[m
+[32m+[m[32mEXPO_PUBLIC_SUPABASE_URL=[m
+[32m+[m[32mEXPO_PUBLIC_SUPABASE_ANON_KEY=[m
+[1mdiff --git a/admin/.env.example b/admin/.env.example[m
+[1mdeleted file mode 100644[m
+[1mindex b0a72a3..0000000[m
+[1m--- a/admin/.env.example[m
+[1m+++ /dev/null[m
+[36m@@ -1,5 +0,0 @@[m
+[31m-NEXT_PUBLIC_SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co[m
+[31m-NEXT_PUBLIC_SUPABASE_ANON_KEY=YOUR_SUPABASE_ANON_KEY[m
+[31m-[m
+[31m-# Optional Phase 2 API base URL. Leave empty for the Phase 1 local demo.[m
+[31m-NEXT_PUBLIC_API_BASE_URL=[m
